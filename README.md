@@ -52,7 +52,7 @@ Check the report first. Then, from the Gmail or Outlook address you applied with
 
 ## How the numbers are counted
 
-The definitions are at the bottom of every report. In short: a prompt is a message sent to an agent by a person or a script, not counting tool results, sub-agent briefs or system messages; a resumed session is counted once; API-equivalent cost uses public list prices per model and is shown only as a measure of volume.
+The definitions are at the bottom of every report. In short: a prompt is a message sent to an agent by a person or a script, not counting tool results, sub-agent briefs or system messages; a resumed session is counted once; API-equivalent cost uses public list prices per model and is shown only as a measure of volume. Claude models are priced by family and version, with 5-minute and 1-hour cache writes at their own rates when the log records the split; a model the script has no list price for is marked with an asterisk and estimated.
 
 ## About Kylon
 

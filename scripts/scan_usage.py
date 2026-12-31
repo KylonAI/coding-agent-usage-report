@@ -29,7 +29,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 DEFAULT_RECIPIENT = "hr@kylon.io"
 LOCAL_TZ = dt.datetime.now().astimezone().tzinfo
 
@@ -90,22 +90,41 @@ TOOL_CATEGORY_LABEL = {
     "other": "Other",
 }
 
-# Public API list prices, USD per 1M tokens: (input, output, cache read, cache write).
-# Matched by substring, most specific first. Used only to estimate what the same
-# usage would cost at API prices; subscription plans pay far less.
-MODEL_PRICES: List[Tuple[str, Tuple[float, float, float, float]]] = [
-    ("fable-5-2", (8.00, 40.00, 0.20, 10.00)),
-    ("mythos-5-2", (8.00, 40.00, 0.20, 10.00)),
-    ("fable", (10.00, 50.00, 1.00, 12.50)),
-    ("mythos", (10.00, 50.00, 1.00, 12.50)),
-    ("opus-5-5", (4.00, 20.00, 0.20, 5.00)),
-    ("opus", (5.00, 25.00, 0.50, 6.25)),
-    ("sonnet-5-5", (2.00, 10.00, 0.10, 2.50)),
-    ("sonnet-5", (2.00, 10.00, 0.20, 2.50)),
-    ("sonnet", (3.00, 15.00, 0.30, 3.75)),
-    ("haiku-5-5", (0.10, 0.50, 0.01, 0.125)),
-    ("haiku", (1.00, 5.00, 0.10, 1.25)),
-]
+# Public API list prices of Claude models, USD per 1M tokens:
+# (input, output, cache read, 5-minute cache write, 1-hour cache write).
+# Source: https://platform.claude.com/docs/en/about-claude/pricing, checked 2026-12-30.
+# Keyed by family and (major, minor) version, so a new or differently written id is
+# never priced as another model. Haiku 5.5 is listed at its rate for prompts up to
+# 100,000 tokens. Used only to estimate what the same usage would cost at API prices;
+# subscription plans pay far less.
+CLAUDE_PRICES: Dict[Tuple[str, Tuple[int, int]], Tuple[float, float, float, float, float]] = {
+    ("fable", (5, 2)): (8.00, 40.00, 0.20, 10.00, 16.00),
+    ("mythos", (5, 2)): (8.00, 40.00, 0.20, 10.00, 16.00),
+    ("fable", (5, 1)): (10.00, 50.00, 0.25, 12.50, 20.00),
+    ("mythos", (5, 1)): (10.00, 50.00, 0.25, 12.50, 20.00),
+    ("fable", (5, 0)): (10.00, 50.00, 1.00, 12.50, 20.00),
+    ("mythos", (5, 0)): (10.00, 50.00, 1.00, 12.50, 20.00),
+    ("opus", (5, 6)): (4.00, 20.00, 0.20, 5.00, 8.00),
+    ("opus", (5, 5)): (4.00, 20.00, 0.20, 5.00, 8.00),
+    ("opus", (5, 0)): (5.00, 25.00, 0.50, 6.25, 10.00),
+    ("opus", (4, 8)): (5.00, 25.00, 0.50, 6.25, 10.00),
+    ("opus", (4, 7)): (5.00, 25.00, 0.50, 6.25, 10.00),
+    ("opus", (4, 6)): (5.00, 25.00, 0.50, 6.25, 10.00),
+    ("opus", (4, 5)): (5.00, 25.00, 0.50, 6.25, 10.00),
+    ("opus", (4, 1)): (15.00, 75.00, 1.50, 18.75, 30.00),
+    ("opus", (4, 0)): (15.00, 75.00, 1.50, 18.75, 30.00),
+    ("sonnet", (5, 6)): (2.00, 10.00, 0.10, 2.50, 4.00),
+    ("sonnet", (5, 5)): (2.00, 10.00, 0.10, 2.50, 4.00),
+    ("sonnet", (5, 0)): (2.00, 10.00, 0.20, 2.50, 4.00),
+    ("sonnet", (4, 6)): (3.00, 15.00, 0.30, 3.75, 6.00),
+    ("sonnet", (4, 5)): (3.00, 15.00, 0.30, 3.75, 6.00),
+    ("sonnet", (4, 0)): (3.00, 15.00, 0.30, 3.75, 6.00),
+    ("haiku", (5, 5)): (0.10, 0.50, 0.01, 0.125, 0.20),
+    ("haiku", (4, 5)): (1.00, 5.00, 0.10, 1.25, 2.00),
+}
+CLAUDE_FAMILY_TIER = {"fable": "frontier", "mythos": "frontier", "opus": "frontier", "sonnet": "standard", "haiku": "light"}
+LIGHT_TIER_WORDS = ("haiku", "luna", "flash", "mini", "nano", "lite", "small", "spark")
+FRONTIER_TIER_WORDS = ("fable", "mythos", "opus", "pro", "ultra")
 # Models without a list price above are estimated at their tier's rate.
 TIER_FALLBACK_PRICES = {
     "frontier": (5.00, 25.00, 0.50, 6.25),
@@ -152,21 +171,78 @@ def classify_provider(model: str) -> str:
     return "other"
 
 
+_CLAUDE3_ID = re.compile(r"claude-(\d)(?:-(\d))?-(opus|sonnet|haiku)")
+_CLAUDE_ID = re.compile(r"(fable|mythos|opus|sonnet|haiku)(?:-(\d+)(?:-(\d)(?!\d))?)?")
+
+
+def parse_claude_model(model: str) -> Optional[Tuple[str, Optional[Tuple[int, int]], bool]]:
+    """(family, (major, minor) or None, fast) for a Claude model id, else None.
+    Reads dated, Bedrock, Vertex, OpenRouter (dotted), GitHub Copilot (claude-opus-41),
+    Claude 3 order, [1m] and -fast ids, raw or after sanitize_model_label()."""
+    m = (model or "").lower()
+    m = re.sub(r"(?<=\d)\[?1m\]?$", "", m)  # claude-opus-4-6[1m], sanitized to ...-4-61m
+    m = m.replace("@", "-")  # Vertex: claude-opus-4-1@20250805
+    m = re.sub(r"(?<=\d)\.(?=\d)", "-", m)  # OpenRouter: claude-opus-4.1
+    m = re.sub(r"-(\d)(20\d{6})(?!\d)", r"-\1-\2", m)  # Vertex id after sanitize: ...-4-120250805
+    fast = bool(re.search(r"-fast(?:-|$)", m))
+    hit = _CLAUDE3_ID.search(m)
+    if hit:
+        return hit.group(3), (int(hit.group(1)), int(hit.group(2) or 0)), fast
+    hit = _CLAUDE_ID.search(m)
+    if not hit:
+        return None
+    family, major, minor = hit.group(1), hit.group(2), hit.group(3)
+    if major is None or len(major) > 2:
+        return family, None, fast
+    if minor is None and len(major) == 2 and not major.startswith("1"):
+        major, minor = major[0], major[1]  # claude-opus-41 is 4.1
+    return family, (int(major), int(minor or 0)), fast
+
+
+def claude_price_entry(model: str) -> Optional[Tuple[Tuple[float, float, float, float, float], bool]]:
+    """Five rates for a Claude id, and whether they are its own list price. A version
+    not in CLAUDE_PRICES is priced as the nearest listed version of its family (ties go
+    to the newer one), an id without a version as the newest one, and a -fast id at
+    standard rates; all three are marked as estimates."""
+    parsed = parse_claude_model(model)
+    if not parsed:
+        return None
+    family, version, fast = parsed
+    rows = {v: p for (f, v), p in CLAUDE_PRICES.items() if f == family}
+    if version in rows:
+        return rows[version], not fast
+    if version is None:
+        return rows[max(rows)], False
+    target = version[0] * 10 + version[1]
+    nearest = min(rows, key=lambda v: (abs(v[0] * 10 + v[1] - target), -(v[0] * 10 + v[1])))
+    return rows[nearest], False
+
+
 def classify_model_tier(model: str) -> str:
     m = (model or "").lower()
-    if any(k in m for k in ("haiku", "luna", "flash", "mini", "nano", "lite", "small", "spark")):
+    parsed = parse_claude_model(m)
+    if parsed:
+        return CLAUDE_FAMILY_TIER[parsed[0]]
+    # Compare segments of the id, so "mini" inside "gemini" or "-pro" inside "-prover" do not count.
+    segs = re.findall(r"[a-z]+|[0-9]+", m)
+    if any(s.startswith(w) for s in segs for w in LIGHT_TIER_WORDS):
         return "light"
-    if any(k in m for k in ("fable", "mythos", "opus", "gpt-6", "o3-pro", "gpt-5-pro", "-pro", "ultra")):
+    if "gpt-6" in m or any(s in FRONTIER_TIER_WORDS for s in segs):
         return "frontier"
     return "standard"
 
 
+def _rates_for(model: str) -> Tuple[Tuple[float, float, float, float, float], bool]:
+    entry = claude_price_entry(model)
+    if entry:
+        return entry
+    p_in, p_out, p_cr, p_cw = TIER_FALLBACK_PRICES[classify_model_tier(model)]
+    return (p_in, p_out, p_cr, p_cw, 2 * p_in), False
+
+
 def price_for(model: str) -> Tuple[Tuple[float, float, float, float], bool]:
-    m = (model or "").lower()
-    for key, prices in MODEL_PRICES:
-        if key in m:
-            return prices, True
-    return TIER_FALLBACK_PRICES[classify_model_tier(m)], False
+    rates, listed = _rates_for(model)
+    return rates[:4], listed
 
 
 def estimate_gtv_usd(
@@ -176,15 +252,21 @@ def estimate_gtv_usd(
     cache_read: int = 0,
     cache_write: int = 0,
     reasoning: int = 0,
+    *,
+    cache_write_1h: int = 0,
 ) -> float:
     """API-equivalent cost. `reasoning` is billed at the output rate; pass 0 when the
-    provider already counts reasoning inside output tokens (OpenAI / Codex do)."""
-    (p_in, p_out, p_cr, p_cw), _ = price_for(model)
+    provider already counts reasoning inside output tokens (OpenAI / Codex do).
+    `cache_write_1h` is the part of `cache_write` that went to the 1-hour cache; the
+    rest is billed at the 5-minute rate."""
+    (p_in, p_out, p_cr, p_cw, p_cw1h), _ = _rates_for(model)
+    cw1h = min(max(cache_write_1h, 0), cache_write)
     return (
         inp * p_in
         + (out + reasoning) * p_out
         + cache_read * p_cr
-        + cache_write * p_cw
+        + (cache_write - cw1h) * p_cw
+        + cw1h * p_cw1h
     ) / 1_000_000.0
 
 
@@ -540,7 +622,7 @@ def scan_claude_code(home: Path, now: dt.datetime, cutoff_30: dt.datetime, cutof
     # responses by message id, tool calls by tool-use id.
     seen_lines: Set[str] = set()
     seen_tools: Set[str] = set()
-    msg_usage: Dict[str, List[Any]] = {}  # id -> [day, in_30, model, main_chain, in, out, cr, cw]
+    msg_usage: Dict[str, List[Any]] = {}  # id -> [day, in_30, model, main_chain, in, out, cr, cw, cw_1h]
     thinking_msgs: Set[str] = set()
     sessions: Dict[str, Dict[str, Any]] = {}
 
@@ -641,11 +723,13 @@ def scan_claude_code(home: Path, now: dt.datetime, cutoff_30: dt.datetime, cutof
                     if not mid:
                         continue
                     usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+                    split = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
                     vals = [
                         int(usage.get("input_tokens") or 0),
                         int(usage.get("output_tokens") or 0),
                         int(usage.get("cache_read_input_tokens") or 0),
                         int(usage.get("cache_creation_input_tokens") or 0),
+                        int(split.get("ephemeral_1h_input_tokens") or 0),
                     ]
                     rec = msg_usage.get(mid)
                     if rec is None:
@@ -658,8 +742,8 @@ def scan_claude_code(home: Path, now: dt.datetime, cutoff_30: dt.datetime, cutof
             continue
 
     main_turns_30: Set[str] = set()
-    for mid, (day_str, in_30, model, main_chain, inp, out, cr, cw) in msg_usage.items():
-        cost = estimate_gtv_usd(model, inp, out, cr, cw, 0)
+    for mid, (day_str, in_30, model, main_chain, inp, out, cr, cw, cw_1h) in msg_usage.items():
+        cost = estimate_gtv_usd(model, inp, out, cr, cw, 0, cache_write_1h=cw_1h)
         tot = inp + out + cr + cw
         st.turns_90d += 1
         st.tokens_90d["input"] += inp
@@ -2284,7 +2368,7 @@ def render_html(report: Dict[str, Any]) -> str:
         + '<table><thead><tr><th>Model</th><th class="hide-sm">Tier</th><th class="r">Share of calls</th>'
           '<th class="r hide-sm">Calls</th><th class="r">API-equivalent</th></tr></thead>'
         + f"<tbody>{model_rows}</tbody></table>"
-        + ('<p class="note">* No public list price built into the script; estimated at its tier\'s rate.</p>' if estimated else "")
+        + ('<p class="note">* No public list price built into the script for this exact model; estimated from the nearest listed version of its family, or at its tier\'s rate.</p>' if estimated else "")
     ) if models else '<p class="note">No model usage found in local logs.</p>'
 
     # ---- agents
@@ -2322,7 +2406,7 @@ def render_html(report: Dict[str, Any]) -> str:
         "slash-command output, system reminders and conversation summaries are not counted. A resumed session is counted once.</dd>"
         "<dt>Agent step</dt><dd>One tool call the agent made (run a command, read or edit a file, search, call a sub-agent or MCP tool).</dd>"
         "<dt>API-equivalent cost</dt><dd>What the same tokens would cost at public API list prices, per model, including "
-        "cache reads and writes. It shows volume; subscription plans pay much less.</dd>"
+        "cache reads and 5-minute and 1-hour cache writes. It shows volume; subscription plans pay much less.</dd>"
         f"<dt>Heavy user</dt><dd>Active on {rules['heavy']['active_days']}+ of the last 30 days, {rules['heavy']['prompts']:,}+ prompts "
         f"and {fmt_usd(rules['heavy']['cost_usd'])}+ API-equivalent. Regular: {rules['regular']['active_days']}+ days and "
         f"{rules['regular']['prompts']}+ prompts.</dd>"
